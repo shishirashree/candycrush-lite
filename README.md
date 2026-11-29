@@ -5,7 +5,12 @@ A match-3 puzzle game written in Python with pygame.
 Swap neighbouring gems to make lines of 3 or more. Chain reactions earn combo
 multipliers. You get 30 moves, so aim for the highest score.
 
-## Run
+**▶ Play in your browser: https://shishirashree.github.io/candycrush-lite/**
+
+There are two versions: `index.html` (browser, works on phone and desktop) and
+`gem_cascade.py` (desktop, pygame).
+
+## Run the desktop version
 
 ```bash
 python3 -m venv .venv          # first time only

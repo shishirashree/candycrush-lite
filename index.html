@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gem Cascade</title>
+<meta name="description" content="Gem Cascade - a match-3 puzzle game. Swap gems, make lines of 3, chain combos.">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #181a26;
+    color: #ebecf5;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+    -webkit-tap-highlight-color: transparent;
+  }
+  h1 { font-size: 1.4rem; margin: 4px 0 10px; letter-spacing: .02em; }
+  #wrap { width: 100%; max-width: 552px; }
+  canvas {
+    display: block; width: 100%; height: auto;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    border-radius: 14px;
+  }
+  .bar { display: flex; gap: 10px; justify-content: center; margin-top: 12px; flex-wrap: wrap; }
+  button {
+    font: inherit; font-weight: 600; color: #ebecf5;
+    background: #2a2d40; border: 1px solid #3c4060; border-radius: 10px;
+    padding: 10px 18px; cursor: pointer;
+  }
+  button:hover { background: #34384f; }
+  button:focus-visible { outline: 2px solid #ffd75a; outline-offset: 2px; }
+  p.help { color: #969ab0; font-size: .9rem; text-align: center; max-width: 552px; line-height: 1.45; margin: 14px 0 0; }
+  kbd { background: #2a2d40; border: 1px solid #3c4060; border-radius: 4px; padding: 0 5px; font-size: .85em; }
+</style>
+</head>
+<body>
+<h1>Gem Cascade</h1>
+<div id="wrap">
+  <canvas id="game" aria-label="Gem Cascade game board"></canvas>
+  <div class="bar">
+    <button id="hintBtn">Hint</button>
+    <button id="restartBtn">Restart</button>
+  </div>
+</div>
+<p class="help">
+  Tap a gem, then a neighbour (or swipe) to swap. Make lines of 3+ to clear them.
+  Chain reactions multiply your points. You have 30 moves.<br>
+  Keyboard: <kbd>H</kbd> hint &nbsp; <kbd>R</kbd> restart
+</p>
+
+<script>
+(() => {
+  // ------------------------------------------------------------ settings
+  const COLS = 8, ROWS = 8, TILE = 64, MARGIN = 20, TOP = 100;
+  const WIDTH = COLS * TILE + MARGIN * 2;
+  const HEIGHT = TOP + ROWS * TILE + MARGIN;
+  const START_MOVES = 30;
+  const SWAP_TIME = 0.15, CLEAR_TIME = 0.22, FALL_SPEED = 900;
+
+  const BG = "#181a26", BOARD_BG = "#242738";
+  const CELL_DARK = "#2a2d40", CELL_LIGHT = "#303448";
+  const TEXT = "#ebecf5", MUTED = "#969ab0", SELECT = "#ffffff", HINT = "#ffd75a";
+
+  // colour + distinct shape per kind
+  const GEM_COLORS = [
+    [235, 87, 87],   // red circle
+    [80, 160, 245],  // blue square
+    [90, 205, 120],  // green diamond
+    [245, 200, 70],  // yellow triangle
+    [180, 110, 235], // purple hexagon
+    [245, 145, 60],  // orange star
+  ];
+  const KINDS = GEM_COLORS.length;
+  const HS_KEY = "gem-cascade-highscore";
+
+  // ------------------------------------------------------------ canvas
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = WIDTH * dpr;
+    canvas.height = HEIGHT * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+  window.addEventListener("resize", resize);
+
+  // ------------------------------------------------------------ board logic
+  const rand = n => Math.floor(Math.random() * n);
+
+  function findMatches(g) {
+    const m = new Set();
+    for (let r = 0; r < ROWS; r++) {
+      let run = 1;
+      for (let c = 1; c <= COLS; c++) {
+        if (c < COLS && g[r][c] !== null && g[r][c] === g[r][c - 1]) run++;
+        else { if (run >= 3) for (let i = 1; i <= run; i++) m.add(r * COLS + c - i); run = 1; }
+      }
+    }
+    for (let c = 0; c < COLS; c++) {
+      let run = 1;
+      for (let r = 1; r <= ROWS; r++) {
+        if (r < ROWS && g[r][c] !== null && g[r][c] === g[r - 1][c]) run++;
+        else { if (run >= 3) for (let i = 1; i <= run; i++) m.add((r - i) * COLS + c); run = 1; }
+      }
+    }
+    return m; // set of r*COLS+c
+  }
+
+  function swap(g, a, b) {
+    const t = g[a[0]][a[1]]; g[a[0]][a[1]] = g[b[0]][b[1]]; g[b[0]][b[1]] = t;
+  }
+
+  function findValidMove(g) {
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++)
+        for (const [dr, dc] of [[0, 1], [1, 0]]) {
+          const r2 = r + dr, c2 = c + dc;
+          if (r2 >= ROWS || c2 >= COLS) continue;
+          swap(g, [r, c], [r2, c2]);
+          const ok = findMatches(g).size > 0;
+          swap(g, [r, c], [r2, c2]);
+          if (ok) return [[r, c], [r2, c2]];
+        }
+    return null;
+  }
+
+  function newBoard() {
+    for (;;) {
+      const g = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+      for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++) {
+          let choices = [...Array(KINDS).keys()];
+          if (c >= 2 && g[r][c - 1] === g[r][c - 2]) choices = choices.filter(k => k !== g[r][c - 1]);
+          if (r >= 2 && g[r - 1][c] === g[r - 2][c]) choices = choices.filter(k => k !== g[r - 1][c]);
+          g[r][c] = choices[rand(choices.length)];
+        }
+      if (findValidMove(g)) return g;
+    }
+  }
+
+  const adjacent = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) === 1;
+  const same = (a, b) => a && b && a[0] === b[0] && a[1] === b[1];
+  const cellCenter = (r, c) => [MARGIN + c * TILE + TILE / 2, TOP + r * TILE + TILE / 2];
+
+  // ------------------------------------------------------------ drawing helpers
+  const rgb = (c, k = 1) => `rgb(${c.map(v => Math.max(0, Math.min(255, Math.round(v * k)))).join(",")})`;
+
+  function roundRect(x, y, w, h, rad) {
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function polygon(pts, dy = 0) {
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y + dy) : ctx.moveTo(x, y + dy)));
+    ctx.closePath();
+  }
+
+  function regular(cx, cy, rad, sides, rot = 0) {
+    return Array.from({ length: sides }, (_, i) => [
+      cx + rad * Math.cos(rot + 2 * Math.PI * i / sides),
+      cy + rad * Math.sin(rot + 2 * Math.PI * i / sides),
+    ]);
+  }
+
+  function star(cx, cy, outer, inner, n = 5) {
+    return Array.from({ length: n * 2 }, (_, i) => {
+      const rad = i % 2 ? inner : outer, a = -Math.PI / 2 + Math.PI * i / n;
+      return [cx + rad * Math.cos(a), cy + rad * Math.sin(a)];
+    });
+  }
+
+  function drawGem(kind, cx, cy, scale = 1) {
+    const r = TILE * 0.36 * scale;
+    if (r < 1) return;
+    const base = GEM_COLORS[kind];
+    let pts = null;
+    if (kind === 1) { const s = r * 0.85; pts = [[cx - s, cy - s], [cx + s, cy - s], [cx + s, cy + s], [cx - s, cy + s]]; }
+    else if (kind === 2) pts = [[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]];
+    else if (kind === 3) pts = regular(cx, cy + r * 0.15, r * 1.05, 3, -Math.PI / 2);
+    else if (kind === 4) pts = regular(cx, cy, r, 6);
+    else if (kind === 5) pts = star(cx, cy, r * 1.05, r * 0.5);
+
+    if (pts) {
+      ctx.fillStyle = rgb(base, 0.6); polygon(pts, 3); ctx.fill();
+      ctx.fillStyle = rgb(base); polygon(pts); ctx.fill();
+    } else {
+      ctx.fillStyle = rgb(base, 0.6); ctx.beginPath(); ctx.arc(cx, cy + 3, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = rgb(base); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = rgb(base, 1.35);
+    ctx.beginPath(); ctx.arc(cx - r * 0.3, cy - r * 0.3, r * (pts ? 0.18 : 0.25), 0, Math.PI * 2); ctx.fill();
+  }
+
+  // ------------------------------------------------------------ game state
+  let highscore = 0;
+  try { highscore = parseInt(localStorage.getItem(HS_KEY), 10) || 0; } catch (e) {}
+  function saveHighscore() { try { localStorage.setItem(HS_KEY, String(highscore)); } catch (e) {} }
+
+  let S;
+  function reset() {
+    S = {
+      grid: newBoard(),
+      offset: Array.from({ length: ROWS }, () => Array(COLS).fill(0)),
+      score: 0, moves: START_MOVES,
+      state: "idle",          // idle | swap | unswap | clear | fall | over
+      selected: null, drag: null, swapCells: null,
+      timer: 0, clearing: new Set(), combo: 0,
+      message: "", messageTimer: 0, hint: null,
+    };
+  }
+  reset();
+
+  const flash = (text, s = 1.2) => { S.message = text; S.messageTimer = s; };
+
+  function trySwap(a, b) {
+    if (S.state !== "idle" || !adjacent(a, b)) return;
+    S.selected = null; S.hint = null;
+    S.swapCells = [a, b]; S.state = "swap"; S.timer = 0;
+  }
+
+  function startClear() {
+    S.clearing = findMatches(S.grid);
+    S.combo++;
+    let gained = S.clearing.size * 10 * S.combo;
+    if (S.clearing.size >= 5) gained += 50;
+    S.score += gained;
+    if (S.combo >= 2) flash(`Combo x${S.combo}!  +${gained}`);
+    else if (S.clearing.size >= 5) flash(`Big match!  +${gained}`);
+    S.state = "clear"; S.timer = 0;
+  }
+
+  function applyGravity() {
+    for (let c = 0; c < COLS; c++) {
+      const oldRows = [];
+      for (let r = 0; r < ROWS; r++) if (S.grid[r][c] !== null) oldRows.push(r);
+      const gems = oldRows.map(r => S.grid[r][c]);
+      const missing = ROWS - gems.length;
+      const col = Array.from({ length: missing }, () => rand(KINDS)).concat(gems);
+      for (let r = 0; r < ROWS; r++) {
+        S.grid[r][c] = col[r];
+        S.offset[r][c] = r < missing ? -missing * TILE : -(r - oldRows[r - missing]) * TILE;
+      }
+    }
+  }
+
+  function settle() {
+    if (S.score > highscore) { highscore = S.score; saveHighscore(); }
+    if (S.moves <= 0) { S.state = "over"; return; }
+    S.state = "idle";
+    if (!findValidMove(S.grid)) { flash("No moves left - shuffling!"); S.grid = newBoard(); }
+  }
+
+  function update(dt) {
+    if (S.messageTimer > 0) S.messageTimer -= dt;
+    if (S.state === "swap" || S.state === "unswap") {
+      S.timer += dt;
+      if (S.timer >= SWAP_TIME) {
+        const [a, b] = S.swapCells;
+        swap(S.grid, a, b);
+        if (S.state === "unswap") { S.swapCells = null; S.state = "idle"; }
+        else if (findMatches(S.grid).size) { S.moves--; S.combo = 0; S.swapCells = null; startClear(); }
+        else { S.state = "unswap"; S.timer = 0; }
+      }
+    } else if (S.state === "clear") {
+      S.timer += dt;
+      if (S.timer >= CLEAR_TIME) {
+        for (const k of S.clearing) S.grid[Math.floor(k / COLS)][k % COLS] = null;
+        S.clearing = new Set();
+        applyGravity();
+        S.state = "fall";
+      }
+    } else if (S.state === "fall") {
+      let moving = false;
+      for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++)
+          if (S.offset[r][c] < 0) { S.offset[r][c] = Math.min(0, S.offset[r][c] + FALL_SPEED * dt); moving = true; }
+      if (!moving) findMatches(S.grid).size ? startClear() : settle();
+    }
+  }
+
+  // ------------------------------------------------------------ render
+  function text(str, x, y, { size = 26, color = TEXT, align = "left", weight = 700 } = {}) {
+    ctx.font = `${weight} ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = "top";
+    ctx.fillText(str, x, y);
+  }
+
+  function cellOutline(r, c, color, width) {
+    ctx.strokeStyle = color; ctx.lineWidth = width;
+    roundRect(MARGIN + c * TILE + 2 + width / 2, TOP + r * TILE + 2 + width / 2, TILE - 4 - width, TILE - 4 - width, 8);
+    ctx.stroke();
+  }
+
+  function draw(now) {
+    ctx.fillStyle = BG; ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+    text("SCORE", MARGIN, 18, { size: 16, color: MUTED, weight: 500 });
+    text(String(S.score), MARGIN, 40);
+    text("MOVES", WIDTH / 2, 18, { size: 16, color: MUTED, weight: 500, align: "center" });
+    text(String(S.moves), WIDTH / 2, 40, { align: "center" });
+    text("BEST", WIDTH - MARGIN, 18, { size: 16, color: MUTED, weight: 500, align: "right" });
+    text(String(highscore), WIDTH - MARGIN, 40, { align: "right" });
+
+    ctx.fillStyle = BOARD_BG;
+    roundRect(MARGIN - 6, TOP - 6, COLS * TILE + 12, ROWS * TILE + 12, 12); ctx.fill();
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++) {
+        ctx.fillStyle = (r + c) % 2 ? CELL_DARK : CELL_LIGHT;
+        roundRect(MARGIN + c * TILE + 2, TOP + r * TILE + 2, TILE - 4, TILE - 4, 8); ctx.fill();
+      }
+
+    if (S.hint) {
+      const w = 2.5 + 1.5 * Math.sin(now / 120);
+      for (const [r, c] of S.hint) cellOutline(r, c, HINT, w);
+    }
+    if (S.selected) cellOutline(S.selected[0], S.selected[1], SELECT, 3);
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(MARGIN, TOP, COLS * TILE, ROWS * TILE); ctx.clip();
+    const swapping = new Map();
+    if (S.swapCells) {
+      const [a, b] = S.swapCells;
+      let t = Math.min(1, S.timer / SWAP_TIME); t = t * t * (3 - 2 * t);
+      const [ax, ay] = cellCenter(...a), [bx, by] = cellCenter(...b);
+      swapping.set(a[0] * COLS + a[1], [ax + (bx - ax) * t, ay + (by - ay) * t]);
+      swapping.set(b[0] * COLS + b[1], [bx + (ax - bx) * t, by + (ay - by) * t]);
+    }
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++) {
+        const kind = S.grid[r][c];
+        if (kind === null) continue;
+        const key = r * COLS + c;
+        let cx, cy;
+        if (swapping.has(key)) [cx, cy] = swapping.get(key);
+        else { [cx, cy] = cellCenter(r, c); cy += S.offset[r][c]; }
+        const scale = S.clearing.has(key) ? Math.max(0, 1 - S.timer / CLEAR_TIME) : 1;
+        drawGem(kind, cx, cy, scale);
+      }
+    ctx.restore();
+
+    if (S.messageTimer > 0) {
+      ctx.font = `700 26px system-ui, -apple-system, sans-serif`;
+      const w = ctx.measureText(S.message).width + 30, h = 48;
+      const cy = TOP + ROWS * TILE / 2;
+      ctx.fillStyle = "rgba(0,0,0,0.67)";
+      roundRect(WIDTH / 2 - w / 2, cy - h / 2, w, h, 12); ctx.fill();
+      ctx.textBaseline = "middle";
+      text(S.message, WIDTH / 2, cy - 13, { align: "center" });
+    }
+
+    if (S.state === "over") {
+      ctx.fillStyle = "rgba(10,10,20,0.8)"; ctx.fillRect(0, 0, WIDTH, HEIGHT);
+      const cy = HEIGHT / 2;
+      text("Out of moves!", WIDTH / 2, cy - 84, { size: 46, align: "center" });
+      text(`Score: ${S.score}`, WIDTH / 2, cy - 14, { align: "center" });
+      text(`Best: ${highscore}`, WIDTH / 2, cy + 22, { color: HINT, align: "center" });
+      text("Tap or press R to play again", WIDTH / 2, cy + 80, { size: 18, color: MUTED, weight: 500, align: "center" });
+    }
+  }
+
+  // ------------------------------------------------------------ input
+  function toBoard(e) {
+    const rect = canvas.getBoundingClientRect();
+    return [(e.clientX - rect.left) * WIDTH / rect.width, (e.clientY - rect.top) * HEIGHT / rect.height];
+  }
+  function cellAt([x, y]) {
+    const c = Math.floor((x - MARGIN) / TILE), r = Math.floor((y - TOP) / TILE);
+    return r >= 0 && r < ROWS && c >= 0 && c < COLS ? [r, c] : null;
+  }
+
+  canvas.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    if (S.state === "over") { reset(); return; }
+    if (S.state !== "idle") return;
+    const p = toBoard(e), cell = cellAt(p);
+    if (!cell) { S.selected = null; return; }
+    if (S.selected && adjacent(S.selected, cell)) { trySwap(S.selected, cell); return; }
+    S.selected = same(cell, S.selected) ? null : cell;
+    S.drag = { p, cell };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!S.drag || S.state !== "idle") return;
+    const [x, y] = toBoard(e), dx = x - S.drag.p[0], dy = y - S.drag.p[1];
+    if (Math.max(Math.abs(dx), Math.abs(dy)) > TILE * 0.4) {
+      const [r, c] = S.drag.cell;
+      const t = Math.abs(dx) > Math.abs(dy) ? [r, c + (dx > 0 ? 1 : -1)] : [r + (dy > 0 ? 1 : -1), c];
+      S.drag = null;
+      if (t[0] >= 0 && t[0] < ROWS && t[1] >= 0 && t[1] < COLS) trySwap([r, c], t);
+    }
+  });
+  const endDrag = () => { S.drag = null; };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+
+  const showHint = () => { if (S.state === "idle") S.hint = findValidMove(S.grid); };
+  document.getElementById("hintBtn").addEventListener("click", showHint);
+  document.getElementById("restartBtn").addEventListener("click", reset);
+  window.addEventListener("keydown", e => {
+    if (e.key === "r" || e.key === "R") reset();
+    else if (e.key === "h" || e.key === "H") showHint();
+  });
+
+  // ------------------------------------------------------------ loop
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); // clamp after tab switches
+    last = now;
+    update(dt);
+    draw(now);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
